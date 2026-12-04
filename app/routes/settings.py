@@ -39,6 +39,7 @@ def register(app: Flask) -> None:
                     ),
                     "ai_width": int(request.form.get("ai_width", 640)),
                     "max_track_age": int(request.form.get("max_track_age", 60)),
+                    "face_det_size": int(request.form.get("face_det_size", 320)),
                 }
                 if (
                     not 0 <= values["threshold"] <= 1

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import base64
+import logging
 import hmac
 from pathlib import Path
 
@@ -25,8 +26,21 @@ from app.services.postgres_face_database import PostgresFaceDatabase
 from app.services.settings_store import SettingsStore
 
 
+def configure_logging() -> None:
+    """Send app logs to stdout (console locally, journalctl under systemd)."""
+    level = getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO)
+    root = logging.getLogger("findsight")
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        root.addHandler(handler)
+        root.propagate = False
+    root.setLevel(level)
+
+
 def create_app() -> Flask:
     load_dotenv()
+    configure_logging()
     ensure_directories()
     app = Flask(__name__)
     app.config.update(

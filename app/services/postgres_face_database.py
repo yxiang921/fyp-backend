@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -16,9 +18,18 @@ import cv2
 from app.services.face_service import MatchResult, cosine_similarity
 
 
+EMBEDDING_CACHE_SECONDS = 15.0  # picks up profiles registered by another process
+
+
 class PostgresFaceDatabase:
     def __init__(self, database_url: Optional[str] = None) -> None:
         self.database_url = database_url or os.environ["DATABASE_URL"]
+        # Live recognition compares every face against all profiles. Reading them
+        # from PostgreSQL each time cost ~70 ms (a new connection per face), so
+        # they are kept in memory and refreshed on change or after a short TTL.
+        self._profiles_lock = threading.Lock()
+        self._profiles: Optional[List[tuple]] = None
+        self._profiles_loaded_at = 0.0
         try:
             import psycopg  # noqa: F401
         except ImportError as exc:
@@ -51,6 +62,7 @@ class PostgresFaceDatabase:
                    embedding=EXCLUDED.embedding, dimensions=EXCLUDED.dimensions, updated_at=NOW()""",
                 (person_id, vector.tobytes(), vector.size),
             )
+        self.invalidate_cache()
 
     def list_people(self) -> List[Dict[str, Any]]:
         with self._connect() as conn, conn.cursor() as cur:
@@ -62,6 +74,7 @@ class PostgresFaceDatabase:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM face_embeddings")
             cur.execute("DELETE FROM face_profiles")
+        self.invalidate_cache()
 
     def delete_case(self, case_number: str) -> bool:
         """Remove the Python face profile associated with a Laravel case."""
@@ -70,17 +83,35 @@ class PostgresFaceDatabase:
                 "DELETE FROM face_profiles WHERE external_id = %s RETURNING external_id",
                 (case_number,),
             )
-            return cur.fetchone() is not None
+            deleted = cur.fetchone() is not None
+        self.invalidate_cache()
+        return deleted
 
-    def best_match(self, embedding: np.ndarray, threshold: float = 0.5) -> MatchResult:
+    def invalidate_cache(self) -> None:
+        with self._profiles_lock:
+            self._profiles = None
+
+    def _cached_profiles(self) -> List[tuple]:
+        with self._profiles_lock:
+            fresh = time.monotonic() - self._profiles_loaded_at < EMBEDDING_CACHE_SECONDS
+            if self._profiles is not None and fresh:
+                return self._profiles
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("""SELECT p.external_id, p.full_name, p.metadata, f.embedding, f.dimensions
                            FROM face_profiles p JOIN face_embeddings f USING (external_id)""")
-            best = MatchResult("Unknown", -1.0, {})
-            for person_id, name, metadata, raw, dimensions in cur.fetchall():
-                score = cosine_similarity(embedding, np.frombuffer(raw, dtype=np.float32, count=dimensions))
-                if score > best.score:
-                    best = MatchResult(name, score, {**(metadata or {}), "person_id": person_id})
+            rows = [(person_id, name, metadata, np.frombuffer(raw, dtype=np.float32, count=dimensions).copy())
+                    for person_id, name, metadata, raw, dimensions in cur.fetchall()]
+        with self._profiles_lock:
+            self._profiles = rows
+            self._profiles_loaded_at = time.monotonic()
+        return rows
+
+    def best_match(self, embedding: np.ndarray, threshold: float = 0.5) -> MatchResult:
+        best = MatchResult("Unknown", -1.0, {})
+        for person_id, name, metadata, vector in self._cached_profiles():
+            score = cosine_similarity(embedding, vector)
+            if score > best.score:
+                best = MatchResult(name, score, {**(metadata or {}), "person_id": person_id})
         return best if best.score >= threshold else MatchResult("Unknown", best.score, {})
 
     def list_cameras(self) -> List[Dict[str, Any]]:

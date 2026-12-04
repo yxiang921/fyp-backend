@@ -55,6 +55,7 @@ def new_engine(camera_database_id: Optional[int] = None) -> VisionEngine:
         face_conf_threshold=float(values.get("face_conf_threshold", 0.45)),
         ai_width=int(values.get("ai_width", 640)),
         max_track_age=int(values.get("max_track_age", 60)),
+        face_det_size=int(values.get("face_det_size", 320)),
     )
 
 
@@ -70,8 +71,11 @@ def camera_stream(camera_id: str) -> CameraStream:
         if camera["id"] == camera_id and camera.get("enabled", True):
             if camera_id not in streams:
                 streams[camera_id] = CameraStream(
-                    new_engine(camera.get("database_id")), camera["source"]
+                    new_engine(camera.get("database_id")), camera["source"], camera_id
                 )
+            elif streams[camera_id].camera_index != camera["source"] and not streams[camera_id].is_running:
+                # The URL was edited in Laravel since this stream was created.
+                streams[camera_id].camera_index = camera["source"]
             return streams[camera_id]
     abort(404, "Camera not found or disabled")
 
@@ -88,3 +92,4 @@ def apply_settings_to_engine(engine: VisionEngine, values: dict) -> None:
     engine.face_conf_threshold = float(values.get("face_conf_threshold", 0.45))
     engine.ai_width = int(values.get("ai_width", 640))
     engine.max_track_age = int(values.get("max_track_age", 60))
+    engine.face_det_size = max(160, int(values.get("face_det_size", 320)))

@@ -58,7 +58,15 @@ python main.py
 
 Optional environment settings: `CAMERA_INDEX` (default `0`), `PORT` (default `5000`), and `FLASK_SECRET_KEY`.
 
+## Live camera troubleshooting
+
+When a live view has no video, the feed shows a status card (CONNECTING, STREAMING, RECONNECTING, ERROR or STOPPED) with the reason, for example "Cannot open … after 10.0s". The same details are logged and returned by `GET /api/cameras/<camera_id>/recognition` (`state`, `message`, `last_error`, `frames_read`, `frames_processed`, and the last 30 `events`).
+
+Logs go to the console (`python main.py`) or, under systemd, to `journalctl -u fyp-ai -f`. Each camera logs when it opens, its first frame, disconnects and reconnects, and every 15 s a summary such as `camera 13.8 fps | AI analysed 155 frames in 15s (10.3/s), avg 23 ms`. Set `LOG_LEVEL=DEBUG` for more detail. Network streams give up opening after 10 s and reconnect automatically when frames stop for 5 s; credentials in stream URLs are replaced with `***` in logs.
+
 ## Video performance
+
+Live recognition loads only the SCRFD detection and ArcFace recognition models (the unused gender/age and landmark models are skipped), shares them across cameras, caches registered face embeddings in memory for 15 s, and runs YOLO once per `yolo_interval` frames. **Live face detector size** in Settings (default 320) trades speed for finding small, distant faces: raise it to 480 or 640 if far-away faces are missed.
 
 Live cameras use periodic YOLO/person tracking and cached recognition for throughput. Uploaded test videos scan each frame directly with SCRFD so cropped or close-up faces do not depend on a YOLO person box; ArcFace results are cached between recognition intervals. Large videos are resized to a maximum inference width of 960 pixels and restored to their original output size.
 

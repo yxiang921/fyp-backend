@@ -57,11 +57,14 @@ def register(app: Flask) -> None:
 
         stream = camera_streams().get(camera_id)
         running = bool(stream and stream.is_running)
+        detail = stream.status() if stream else {
+            "state": "stopped", "message": "Recognition has not been started yet.", "events": []}
         return jsonify({
             "success": True,
             "camera_id": camera_id,
             "running": running,
             "status": "running" if running else "stopped",
+            **detail,
         })
 
     @app.get("/outputs/<path:filename>")

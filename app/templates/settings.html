@@ -30,6 +30,10 @@
       <input name="ai_width" type="number" min="160" max="1920" value="{{ settings.ai_width }}">
       <small>YOLO input resolution width. Lower = faster but may miss small persons.</small>
     </label>
+    <label>Live face detector size (px)
+      <input name="face_det_size" type="number" min="160" max="640" step="32" value="{{ settings.face_det_size }}">
+      <small>Face detector input for each person in live video. 320 is fast; raise to 480 or 640 if far faces are missed.</small>
+    </label>
     <label>Maximum inference width
       <input name="inference_max_width" type="number" min="320" value="{{ settings.inference_max_width }}">
       <small>Max width for video-file processing (higher quality, slower).</small>

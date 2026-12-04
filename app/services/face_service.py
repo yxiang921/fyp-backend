@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import logging
 import os
 import pickle
 import shutil
@@ -43,8 +44,34 @@ except Exception:  # pragma: no cover
 
 try:
     from insightface.app import FaceAnalysis
+    from insightface.app.common import Face
 except Exception:  # pragma: no cover
     FaceAnalysis = None
+    Face = None
+
+DEFAULT_FACE_DET_SIZE = 320          # SCRFD input size for live person crops (full images use 640)
+
+_FACE_APP = None
+_FACE_APP_LOCK = threading.Lock()
+
+
+def shared_face_app():
+    """Load SCRFD + ArcFace once per process and share it between engines.
+
+    Only the detection and recognition models are loaded: the gender/age and
+    landmark models in buffalo_s were never used and cost ~150 ms per face.
+    ONNX Runtime sessions are safe to call from several threads.
+    """
+    global _FACE_APP
+    with _FACE_APP_LOCK:
+        if _FACE_APP is None:
+            started = time.time()
+            app = FaceAnalysis(name="buffalo_s", allowed_modules=["detection", "recognition"])
+            app.prepare(ctx_id=-1, det_size=(640, 640))
+            _FACE_APP = app
+            logging.getLogger("findsight.engine").info(
+                "face models loaded in %.1fs", time.time() - started)
+        return _FACE_APP
 
 # ---------------------------------------------------------------------------
 # Configurable defaults (overridable via settings.json or constructor kwargs)
@@ -294,6 +321,7 @@ class VisionEngine:
         face_conf_threshold: float = DEFAULT_FACE_CONF_THRESHOLD,
         ai_width: int = DEFAULT_AI_WIDTH,
         max_track_age: int = DEFAULT_MAX_TRACK_AGE,
+        face_det_size: int = DEFAULT_FACE_DET_SIZE,
     ) -> None:
         ensure_directories()
         self.face_db = face_db
@@ -319,6 +347,7 @@ class VisionEngine:
         self.face_conf_threshold = max(0.1, min(1.0, face_conf_threshold))
         self.ai_width = max(160, ai_width)
         self.max_track_age = max(10, max_track_age)
+        self.face_det_size = max(160, face_det_size)
 
         # Alert cooldown
         self.alert_cooldown_seconds = alert_cooldown_seconds
@@ -350,6 +379,7 @@ class VisionEngine:
         # ── Standalone ByteTrack ──────────────────────────────────────────
         self._byte_tracker: Any = None
         self._byte_tracker_ready = False
+        self._last_persons: Optional[List[Dict[str, Any]]] = None
 
         # ── FPS / latency monitoring ──────────────────────────────────────
         self._fps_lock = threading.Lock()
@@ -380,8 +410,24 @@ class VisionEngine:
 
         # ── Load models ONCE ──────────────────────────────────────────────
         self.person_model = YOLO(yolo_model_path)
-        self.face_app = FaceAnalysis(name="buffalo_s")
-        self.face_app.prepare(ctx_id=-1, det_size=(640, 640))
+        self.face_app = shared_face_app()
+
+    def _detect_faces(self, image: np.ndarray, det_size: int) -> List[Any]:
+        """FaceAnalysis.get() with a per-call SCRFD input size.
+
+        Person crops are small, so a 320 px detector input finds the same faces
+        about 4x faster than the 640 px used for full photos and video frames.
+        """
+        det_model = self.face_app.det_model
+        bboxes, kpss = det_model.detect(image, input_size=(det_size, det_size), max_num=0, metric="default")
+        faces = []
+        for i in range(bboxes.shape[0]):
+            face = Face(bbox=bboxes[i, 0:4], kps=None if kpss is None else kpss[i], det_score=bboxes[i, 4])
+            for taskname, model in self.face_app.models.items():
+                if taskname != "detection":
+                    model.get(image, face)
+            faces.append(face)
+        return faces
 
     # ------------------------------------------------------------------
     # Standalone ByteTrack (not coupled to YOLO's model.track())
@@ -461,45 +507,29 @@ class VisionEngine:
         return boxes
 
     def _person_detections(self, frame: np.ndarray) -> List[Dict[str, Any]]:
-        """Get person detections for the current frame.
+        """Get tracked person boxes for the current frame.
 
-        On YOLO frames: run full detection + feed to ByteTrack.
-        On skip frames: advance ByteTrack with empty detections (Kalman predict only).
+        YOLO + ByteTrack (ultralytics ``model.track``) runs once every
+        ``yolo_interval`` AI frames; the frames in between reuse the last boxes.
+
+        The previous version paired ``predict`` with a standalone BYTETracker
+        whose constructor changed in newer ultralytics releases. Its init failed
+        silently, so every frame ran YOLO twice (predict, then track) and the
+        YOLO interval setting never took effect.
         """
-        h, w = frame.shape[:2]
-
-        # Lazy-init ByteTrack on first call
-        if not self._byte_tracker_ready:
-            self._init_byte_tracker()
-
         is_yolo_frame = (
             self.yolo_interval <= 1
             or self.frame_number <= 1  # always detect on the first AI frame
             or self.frame_number % self.yolo_interval == 0
-            or self._byte_tracker is None  # fallback
+            or self._last_persons is None
         )
+        if not is_yolo_frame:
+            return list(self._last_persons)
 
-        if is_yolo_frame:
-            # Run YOLO detection
-            t0 = time.time()
-            dets = self._extract_detections_from_predict(frame)
-            self._record_yolo_fps(t0)
-
-            if self._byte_tracker is not None:
-                # Feed to standalone ByteTrack
-                tracks = self._byte_tracker.update(dets, (h, w), (h, w))
-                detections = self._tracks_to_detections(tracks)
-            else:
-                # Fallback: use model.track() (original behaviour)
-                detections = self._fallback_track(frame)
-        else:
-            # Skip frame – advance ByteTrack with empty detections
-            if self._byte_tracker is not None:
-                tracks = self._byte_tracker.update(np.empty((0, 6)), (h, w), (h, w))
-                detections = self._tracks_to_detections(tracks)
-            else:
-                detections = self._fallback_track(frame)
-
+        t0 = time.time()
+        detections = self._fallback_track(frame)
+        self._record_yolo_fps(t0)
+        self._last_persons = detections
         return detections
 
     def _tracks_to_detections(self, tracks: List[Any]) -> List[Dict[str, Any]]:
@@ -528,6 +558,7 @@ class VisionEngine:
             tracker=self.tracker,
             classes=[0],
             conf=0.35,
+            imgsz=self.ai_width,
             verbose=False,
         )
         detections: List[Dict[str, Any]] = []
@@ -642,7 +673,7 @@ class VisionEngine:
 
             if should_recognize:
                 # ── Step 3: Selective SCRFD (face detection) ──────────
-                faces = self.face_app.get(person_crop)
+                faces = self._detect_faces(person_crop, self.face_det_size)
                 for face in faces:
                     # ── Step 4: Face quality filter ───────────────────
                     usable, quality = self._face_is_usable(face, person_crop)
@@ -1314,6 +1345,7 @@ class VisionEngine:
         # Reset standalone ByteTrack
         self._byte_tracker = None
         self._byte_tracker_ready = False
+        self._last_persons = None
 
         # Clear enhanced face cache
         self.face_cache.clear()

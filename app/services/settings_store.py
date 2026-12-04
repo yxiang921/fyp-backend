@@ -33,6 +33,7 @@ DEFAULTS: Dict[str, Any] = {
     "face_conf_threshold": 0.45,    # minimum SCRFD detection confidence for recognition
     "ai_width": 640,                # AI inference width (height auto-scaled from frame)
     "max_track_age": 60,            # frames before a stale track is purged from cache
+    "face_det_size": 320,           # SCRFD input size for live person crops (lower = faster)
 }
 
 
