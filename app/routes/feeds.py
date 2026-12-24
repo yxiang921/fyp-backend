@@ -1,10 +1,27 @@
 """Live camera feed, recognition control, and output file serving."""
 from __future__ import annotations
 
+import os
+import threading
+
 from flask import Flask, Response, abort, flash, jsonify, redirect, request, send_from_directory, url_for
 
 from app.routes._shared import camera_stream, camera_streams, cameras
 from app.services.face_service import OUTPUT_DIR
+
+
+# Each open live view holds one server thread (gunicorn runs 16). Cap them so
+# the API and /health always have threads left.
+MAX_VIEWERS = int(os.environ.get("MAX_FEED_VIEWERS", "10"))
+_viewer_slots = threading.BoundedSemaphore(MAX_VIEWERS)
+
+
+def feed_response(stream) -> Response:
+    if not _viewer_slots.acquire(blocking=False):
+        abort(503, "Too many live views are open. Close one and try again.")
+    response = Response(stream.frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    response.call_on_close(_viewer_slots.release)
+    return response
 
 
 def register(app: Flask) -> None:
@@ -13,17 +30,11 @@ def register(app: Flask) -> None:
         available = cameras()
         if not available:
             abort(404, "No online cameras are available")
-        return Response(
-            camera_stream(available[0]["id"]).frames(),
-            mimetype="multipart/x-mixed-replace; boundary=frame",
-        )
+        return feed_response(camera_stream(available[0]["id"]))
 
     @app.get("/video_feed/<camera_id>")
     def named_video_feed(camera_id: str):
-        return Response(
-            camera_stream(camera_id).frames(),
-            mimetype="multipart/x-mixed-replace; boundary=frame",
-        )
+        return feed_response(camera_stream(camera_id))
 
     @app.post("/cameras/<camera_id>/recognition")
     def camera_recognition(camera_id: str):

@@ -129,6 +129,10 @@ class CameraStream:
         Yields each new camera frame once. While no frame is available it yields
         a status card about once a second, so the viewer sees what is happening
         instead of a black box.
+
+        Something is always written at least once a second. A closed browser is
+        only noticed on a write, so a silent feed would hold its server thread
+        forever and eventually block every request, including /health.
         """
         last_seq = -1
         while True:
@@ -136,14 +140,11 @@ class CameraStream:
                 if self._display_seq == last_seq or self._display_frame is None:
                     self._display_cond.wait(timeout=1.0)
                 frame, seq = self._display_frame, self._display_seq
-            if frame is not None and seq != last_seq:
-                last_seq = seq
-            elif frame is None:
+            last_seq = seq
+            if frame is None:
                 with self._state_lock:
                     state, message = self._state, self._message
                 frame = status_card(self.camera_id, state, message)
-            else:
-                continue
             yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame + b"\r\n"
 
     # ------------------------------------------------------------------
@@ -214,6 +215,8 @@ class CameraStream:
                     problem = f"{source} opened but sent no video for {NO_FRAME_RECONNECT_S:.0f}s."
                 camera.release()
                 if not stop.is_set():
+                    with self._display_cond:
+                        self._display_frame = None  # show the status card, not a frozen picture
                     self._set_state(run_id, "reconnecting", f"Lost video: {problem} Reconnecting...", error=True)
                     stop.wait(1.0)
         except Exception as exc:  # pragma: no cover - last-resort guard
