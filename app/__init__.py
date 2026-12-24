@@ -14,6 +14,13 @@ import logging
 import hmac
 from pathlib import Path
 
+import certifi
+
+# The FFmpeg inside the Linux OpenCV wheel has no trusted-certificate list, so
+# every https:// camera failed with "certificate verify failed". Set before
+# OpenCV is loaded; verification stays on.
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request
 
